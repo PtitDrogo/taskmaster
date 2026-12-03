@@ -2,23 +2,11 @@
 #include "utils.hpp"
 #include <sstream>
 
-static int handleShutdown(int client_fd) {
+// Never blocks: only asks the question. The answer is the client's next line and
+// is handled at the top of handleCommands, so the daemon keeps running meanwhile.
+static void handleShutdown(int client_fd, Configs &configs) {
+    configs.clients[client_fd].awaitingShutdownConfirm = true;
     reply(client_fd, "Really shut the remote supervisord process down y/N?\n");
-
-    char buf[256] = {0};
-    ssize_t n = read(client_fd, buf, sizeof(buf) - 1);
-
-    if (n <= 0) {
-        return CLIENT_DISCONNECT;
-    }
-    std::string promptRes(buf);
-    if (promptRes == "y") {
-        reply(client_fd, "Shutting down\n");
-        return SHUTDOWN;
-    } else {
-        reply(client_fd, "Shutdown aborted\n");
-        return ABORTED;
-    }
 }
 
 static void handleStart(int client_fd, Configs &configs, const std::string &name) {
@@ -50,6 +38,14 @@ static void handleStop(int client_fd, Configs &configs, const std::string &name)
     auto [cfg, p] = configs.findByProgramName(name);
     if (!cfg || !p) {
         reply(client_fd, "ERROR no such program: " + name + "\n");
+        return;
+    }
+
+    // Someone else already asked: wait for that same stop instead of failing.
+    // Last command wins, so a pending restart is cancelled.
+    if (p->state == State::Stopping) {
+        p->restarting = false;
+        p->addWaiter(client_fd);
         return;
     }
 
@@ -91,7 +87,12 @@ static void handleRestart(int client_fd, Configs &configs, const std::string &na
         cfg->requestStop(*p, client_fd);
         p->restarting = true;
         should_wait = true;
-    } else if (p->state != State::Stopping) {
+    } else if (p->state == State::Stopping) {
+        // already on its way down (stop, restart or reload from someone else)
+        p->restarting = true;
+        p->addWaiter(client_fd);
+        should_wait = true;
+    } else {
         p->curr_retries = 0;
         cfg->startProgram(*p);
     }
@@ -167,12 +168,23 @@ static void handleAttach(int client_fd, Configs &configs, const std::string &nam
         return;
     }
 
-    reply(client_fd, "ATTACHED\n");
-    reply(client_fd, p->scrollback);
+    reply(client_fd, "ATTACHED\n"); // last framed message, what follows is the raw stream
+    sendRaw(client_fd, p->scrollback);
     p->attached_client = client_fd;
 }
 
 int handleCommands(int client_fd, std::string fullCmd, Configs &configs) {
+    ClientState &cs = configs.clients[client_fd];
+    if (cs.awaitingShutdownConfirm) {
+        cs.awaitingShutdownConfirm = false;
+        if (fullCmd == "y" || fullCmd == "Y") {
+            reply(client_fd, "Shutting down\n");
+            return SHUTDOWN;
+        }
+        reply(client_fd, "Shutdown aborted\n");
+        return ABORTED;
+    }
+
     std::istringstream iss(fullCmd);
     std::string cmd;
     std::string arg;
@@ -181,7 +193,7 @@ int handleCommands(int client_fd, std::string fullCmd, Configs &configs) {
     if (cmd == "status") {
         handleStatusCmd(client_fd, configs);
     } else if (cmd == "shutdown") {
-        return handleShutdown(client_fd);
+        handleShutdown(client_fd, configs);
     } else if (cmd == "start") {
         if (arg.empty()) {
             reply(client_fd, "ERROR usage: " + cmd + " <program>\n");

@@ -1,4 +1,5 @@
 #include "client.hpp"
+#include <csignal>
 #include <readline/readline.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -32,6 +33,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    signal(SIGPIPE, SIG_IGN);
     int fd = ClientConfig::startClient();
     if (fd == -1)
         return EXIT_FAILURE;
@@ -48,15 +50,20 @@ int main(int argc, char *argv[]) {
         if (input == "help") {
             std::cout << HELP_STRING << std::endl;
         } else if (!input.empty()) {
-            reply(fd, input);
+            if (!printUnsolicited(fd) || !sendLine(fd, input)) {
+                std::cerr << "Connection to the server lost\n";
+                break;
+            }
             if (input.rfind("attach", 0) == 0) {
                 attachSession(fd);
                 continue;
             }
-            readResponseAndPrint(fd);
+            if (!readResponseAndPrint(fd)) {
+                std::cerr << "Connection to the server lost\n";
+                break;
+            }
         }
     }
-    readResponseAndPrint(fd);
     clear_history();
     close(fd);
     return 0;

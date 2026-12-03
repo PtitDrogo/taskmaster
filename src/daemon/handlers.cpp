@@ -26,20 +26,24 @@ void handleDeadProcesses(Configs &configs) {
             continue;
         cfg->onExit(*p, status);
 
-        int fd = p->waiting_client;
-        if (fd != -1) {
-            p->waiting_client = -1;
-            bool othersPending = false;
+        std::vector<int> waiters;
+        waiters.swap(p->waiting_clients);
+        if (waiters.empty())
+            continue;
+
+        const char *msg = p->state == State::Starting ? "restarted\n" : "stopped\n";
+        for (int fd : waiters) {
             // this is if we ever go back to group delete.
+            bool othersPending = false;
             for (auto &q : cfg->programs)
-                if (q.waiting_client == fd)
+                if (std::find(q.waiting_clients.begin(), q.waiting_clients.end(), fd) != q.waiting_clients.end())
                     othersPending = true;
-            if (!othersPending) {
-                reply(fd, p->state == State::Starting ? "restarted\n" : "stopped\n");
-                if (cfg->isExiled()) {
-                    configs.m_configs.erase(cfg->getName());
-                }
-            }
+            if (!othersPending)
+                reply(fd, msg);
+        }
+        if (cfg->isExiled()) {
+            std::string name = cfg->getName();
+            configs.m_configs.erase(name);
         }
     }
 }
@@ -64,41 +68,73 @@ void handleAttachedInput(program &p, const char *buf, ssize_t n) {
     if (len > 0)
         write(p.master_fd, buf, len);
     if (key) {
-        reply(p.attached_client, std::string(1, DETACH_KEY));
+        sendRaw(p.attached_client, std::string(1, DETACH_KEY));
         p.attached_client = -1;
     }
 }
 
+static constexpr size_t MAX_LINE = 64 * 1024;
+
+static void dropClient(std::vector<pollfd> &fds, size_t i, Configs &configs) {
+    int fd = fds[i].fd;
+    configs.forgetClient(fd);
+    dropPendingOutput(fd);
+    close(fd);
+    fds.erase(fds.begin() + i);
+}
+
+// Consumes every complete line buffered for this client. While the client is
+// attached to a program, its bytes are raw terminal input instead of commands.
+static int processClientInput(int client_fd, ClientState &cs, Configs &configs) {
+    while (!cs.inbuf.empty()) {
+        if (program *ap = configs.findAttached(client_fd)) {
+            handleAttachedInput(*ap, cs.inbuf.data(), cs.inbuf.size());
+            cs.inbuf.clear();
+            return 1;
+        }
+        size_t nl = cs.inbuf.find('\n');
+        if (nl == std::string::npos)
+            return cs.inbuf.size() > MAX_LINE ? CLIENT_DISCONNECT : 1;
+
+        std::string line = cs.inbuf.substr(0, nl);
+        cs.inbuf.erase(0, nl + 1);
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+
+        int err = handleCommands(client_fd, line, configs);
+        if (err == SHUTDOWN || err == CLIENT_DISCONNECT)
+            return err;
+    }
+    return 1;
+}
+
 int readClientInputs(std::vector<pollfd> &fds, Configs &configs) {
     for (size_t i = fds.size(); i-- > 1;) {
-        if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR)))
-            continue;
-
         int client_fd = fds[i].fd;
-        char buf[256] = {0};
-        ssize_t n = read(client_fd, buf, sizeof(buf) - 1);
+        short revents = fds[i].revents;
 
+        if (revents & POLLOUT)
+            flushPendingOutput(client_fd);
+        if (!(revents & (POLLIN | POLLHUP | POLLERR)))
+            continue;
+
+        char buf[4096];
+        ssize_t n = read(client_fd, buf, sizeof(buf));
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+            continue;
         if (n <= 0) {
-            configs.forgetClient(client_fd);
-            close(client_fd);
-            fds.erase(fds.begin() + i);
+            dropClient(fds, i, configs);
             continue;
         }
 
-        if (program *ap = configs.findAttached(client_fd)) {
-            handleAttachedInput(*ap, buf, n);
-            continue;
-        }
-
-        std::string cmd(buf);
-        int err = handleCommands(client_fd, cmd, configs);
+        ClientState &cs = configs.clients[client_fd];
+        cs.inbuf.append(buf, n);
+        int err = processClientInput(client_fd, cs, configs);
         if (err == SHUTDOWN) {
             cleanup(fds, configs);
             return 0;
         } else if (err == CLIENT_DISCONNECT) {
-            configs.forgetClient(client_fd);
-            close(client_fd);
-            fds.erase(fds.begin() + i);
+            dropClient(fds, i, configs);
         }
     }
     return 1;

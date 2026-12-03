@@ -33,7 +33,7 @@ struct program {
     time_t backoff_until = 0;
     bool killing = false; // a stop was requested
     time_t kill_deadline = 0;
-    int waiting_client = -1; // for matt-daemon, make this a vector.
+    std::vector<int> waiting_clients; // clients waiting for this program to finish stopping
     bool restarting = false;
     bool spawn_failed = false;
 
@@ -43,11 +43,16 @@ struct program {
     std::string scrollback;
     bool exiled = false;
 
+    void addWaiter(int fd) {
+        if (fd != -1 && std::find(waiting_clients.begin(), waiting_clients.end(), fd) == waiting_clients.end())
+            waiting_clients.push_back(fd);
+    }
+
     void print() {
         std::cout << std::boolalpha << "program{pid=" << pid << " state=" << static_cast<int>(state)
                   << " start_time=" << start_time << " curr_retries=" << curr_retries
                   << " backoff_until=" << backoff_until << " killing=" << killing << " kill_deadline=" << kill_deadline
-                  << " waiting_client=" << waiting_client << " restarting=" << restarting << "}\n";
+                  << " waiting_clients=" << waiting_clients.size() << " restarting=" << restarting << "}\n";
     }
 };
 

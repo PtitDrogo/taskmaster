@@ -23,9 +23,17 @@ struct AttachedClients {
     bool isErr;
 };
 
+// Per-connection state. A client's bytes arrive in arbitrary chunks, so they are
+// buffered here until a full '\n'-terminated line is available.
+struct ClientState {
+    std::string inbuf;
+    bool awaitingShutdownConfirm = false;
+};
+
 struct Configs {
     ServerConfig server;
     std::map<std::string, ProgramConfig> m_configs;
+    std::unordered_map<int, ClientState> clients;
 
     void printSettings() const {
         server.printSettings();
@@ -67,10 +75,11 @@ struct Configs {
     }
 
     void forgetClient(int fd) {
+        clients.erase(fd);
         for (auto &[name, cfg] : m_configs)
             for (auto &p : cfg.programs) {
-                if (p.waiting_client == fd)
-                    p.waiting_client = -1;
+                p.waiting_clients.erase(std::remove(p.waiting_clients.begin(), p.waiting_clients.end(), fd),
+                                        p.waiting_clients.end());
                 if (p.attached_client == fd)
                     p.attached_client = -1;
             }

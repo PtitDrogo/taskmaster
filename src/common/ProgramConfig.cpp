@@ -495,7 +495,7 @@ void ProgramConfig::startProgram(program &p) {
 
 void ProgramConfig::closeMaster(program &p) {
     if (p.attached_client != -1) {
-        reply(p.attached_client, std::string(1, DETACH_KEY));
+        sendRaw(p.attached_client, std::string(1, DETACH_KEY));
         p.attached_client = -1;
     }
     if (p.master_fd != -1) {
@@ -514,7 +514,7 @@ void ProgramConfig::onMasterReadable(program &p) {
         if (p.scrollback.size() > SCROLLBACK_MAX)
             p.scrollback.erase(0, p.scrollback.size() - SCROLLBACK_MAX);
         if (p.attached_client != -1)
-            write(p.attached_client, buf, n);
+            sendRaw(p.attached_client, buf, n);
     } else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
         closeMaster(p);
     }
@@ -537,7 +537,7 @@ void ProgramConfig::onErrReadable(program &p) {
         if (p.scrollback.size() > SCROLLBACK_MAX)
             p.scrollback.erase(0, p.scrollback.size() - SCROLLBACK_MAX);
         if (p.attached_client != -1)
-            write(p.attached_client, buf, n);
+            sendRaw(p.attached_client, buf, n);
     } else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
         closeErr(p);
     }
@@ -553,7 +553,7 @@ bool ProgramConfig::requestStop(program &p, int client_fd) {
     p.killing = true;
     p.state = State::Stopping;
     p.kill_deadline = time(nullptr) + stopwaitsecs;
-    p.waiting_client = client_fd;
+    p.addWaiter(client_fd);
     kill(-p.pid, stopsignal);
     return true;
 }

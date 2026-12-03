@@ -5,6 +5,7 @@
 #include "utils.hpp"
 #include <Logger.hpp>
 #include <csignal>
+#include <fcntl.h>
 #include <cstring>
 #include <poll.h>
 #include <string>
@@ -46,6 +47,10 @@ int main(int argc, char *argv[]) {
 
     setup_signal_handlers();
 
+    // accept() is drained in a loop, so it must not block
+    fcntl(server_fd, F_SETFD, FD_CLOEXEC);
+    fcntl(server_fd, F_SETFL, fcntl(server_fd, F_GETFL) | O_NONBLOCK);
+
     std::vector<pollfd> fds;
     fds.push_back({server_fd, POLLIN, 0});
 
@@ -54,6 +59,9 @@ int main(int argc, char *argv[]) {
 
     while (true) {
         std::vector<pollfd> pfds = fds;
+        for (size_t i = 1; i < pfds.size(); ++i)
+            if (hasPendingOutput(pfds[i].fd))
+                pfds[i].events |= POLLOUT;
         std::vector<AttachedClients> attachedClients;
         configs.addAttachedFds(pfds, attachedClients);
 
@@ -97,8 +105,12 @@ int main(int argc, char *argv[]) {
             continue;
 
         if (fds[0].revents & POLLIN) {
-            int client_fd = accept(server_fd, nullptr, nullptr);
-            if (client_fd >= 0) {
+            int client_fd;
+            while ((client_fd = accept(server_fd, nullptr, nullptr)) >= 0) {
+                // O_NONBLOCK: a slow client must never stall the daemon.
+                // FD_CLOEXEC: supervised programs must not inherit client sockets.
+                fcntl(client_fd, F_SETFD, FD_CLOEXEC);
+                fcntl(client_fd, F_SETFL, fcntl(client_fd, F_GETFL) | O_NONBLOCK);
                 fds.push_back({client_fd, POLLIN, 0});
             }
         }
